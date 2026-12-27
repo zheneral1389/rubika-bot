@@ -27,7 +27,12 @@ async def run_slot(n: int):
 
     try:
         async with app:
+            watcher = asyncio.create_task(bot.watch())
             print(f"[slot {n}] وصل شد و منتظر پیامه.", flush=True)
+            listen = getattr(app, "run_until_disconnected", None) or getattr(app, "get_updates", None)
+            print(f"[slot {n}] شنود پیام: {getattr(listen, '__name__', listen)}", flush=True)
+            if listen:
+                await listen()
             await asyncio.Event().wait()
     except Exception as e:
         print(f"[slot {n}] قطع شد: {repr(e)}", flush=True)

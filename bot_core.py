@@ -1,11 +1,13 @@
 """منطق پخش موزیک برای یه اکانت (چون هر اکانت فقط یه کال هم‌زمان می‌تونه داشته باشه)."""
-import asyncio, json, secrets, subprocess, time
+import asyncio, json, os, re, secrets, subprocess
 from array import array
 from pathlib import Path
 
 from aiortc import MediaStreamTrack, RTCPeerConnection
 from aiortc.mediastreams import MediaStreamError
 from av import AudioFrame
+
+import license
 
 AUDIO_EXT = {".mp3", ".m4a", ".ogg", ".wav", ".flac", ".aac", ".opus"}
 MAX_BYTES = 50 * 1024 * 1024
@@ -50,8 +52,9 @@ HELP = """🎵 ربات موزیک
 • صف | پاک کردن صف
 • تکرار | تکرار خاموش
 • جلو 30 | عقب 30 | صدا 50
-مدیر گروه: ادمین | رفع ادمین (با ریپلای)
-همگانی | همگانی خاموش"""
+مالک گروه: ادمین | رفع ادمین (با ریپلای)
+همگانی | همگانی خاموش
+اشتراک"""
 
 
 class AccountBot:
@@ -63,8 +66,9 @@ class AccountBot:
         self.files = base / "downloads"
         self.files.mkdir(exist_ok=True, parents=True)
         self.conf = base / "config.json"
-        self.cfg = json.loads(self.conf.read_text("utf-8")) if self.conf.exists() else {"groups": {}, "volume": 80}
-        self.cfg.setdefault("groups", {})
+        self.cfg = json.loads(self.conf.read_text("utf-8")) if self.conf.exists() else {"volume": 80}
+        self.slot = base.name.removeprefix("slot")
+        self.store = license.Store(base.parent)
         self.task = self.done = self.src = self.guid = self.title = None
         self.pos, self.paused, self.loop = 0.0, None, False
         self.queue, self.peers, self.lock = [], [], asyncio.Lock()
@@ -161,18 +165,64 @@ class AccountBot:
             await self.play(guid, path)
             await update.reply("▶️ " + title)
 
-    def group(self, gid):
-        return self.cfg["groups"].setdefault(gid, {"admins": [], "public": False})
+    async def watch(self):
+        """وقتی اشتراک تموم یا لغو شد، پخش قطع می‌شه."""
+        while True:
+            try:
+                gid = None
+                with self.store.edit() as d:
+                    sub = d["subs"].get(self.slot)
+                    if sub and not sub["ended"] and not license.active(sub):
+                        sub["ended"], gid = True, sub["gid"]
+                if gid:
+                    async with self.lock:
+                        self.queue.clear()
+                        self.paused, self.loop = None, False
+                        if self.guid == gid:
+                            await self.stop()
+                    await self.app.send_message(gid, "⛔️ اشتراک این گروه تموم شد.")
+            except Exception as e:
+                print("watch:", repr(e))
+            await asyncio.sleep(20)
+
+    async def private(self, update, uid, text):
+        if self.slot != "1":
+            return
+        key = os.environ.get("SLOT1_KEY", "")
+        if key and text == f"مالک {key}":
+            with self.store.edit() as d:
+                d["owner"] = uid
+            return await update.reply("✅ شما مالک کل شدید.\n\n" + license.PANEL)
+        answer = license.panel(self.store, uid, text)
+        if answer:
+            await update.reply(answer)
 
     async def handle(self, update):
         text = (update.text or "").strip()
         uid, gid = update.author_guid, update.object_guid
-        if not text or not uid or not gid.startswith("g"):
+        if not text or not uid:
             return
-        g = self.group(gid)
-        owner = not g["admins"] and not g["public"]       # هنوز هیچ ادمینی تنظیم نشده = باز برای همه
-        admin = owner or g["public"] or uid in g["admins"]
-        if not admin:
+        print(f"[slot {self.slot}] پیام رسید ({gid[:1]})", flush=True)
+        if gid.startswith("u"):
+            if uid == gid:          # فقط پیام طرف مقابل، نه پیام خود ربات
+                await self.private(update, uid, text)
+            return
+        if not gid.startswith("g"):
+            return
+        if re.fullmatch(r"VIP-[0-9A-Fa-f]{10}", text):
+            answer = license.redeem(self.store, self.slot, gid, uid, text.upper())
+            if answer:
+                await update.reply(answer)
+            return
+        d = self.store.read()
+        boss = uid == d["owner"]
+        sub = d["subs"].get(self.slot)
+        if not (license.active(sub) and sub["gid"] == gid):
+            if not boss:
+                return
+            sub = None
+        owner = boss or uid == sub["owner"]
+        if not (owner or sub["public"] or uid in sub["admins"]):
             return
         try:
             if text == "راهنمای موزیک":
@@ -223,17 +273,25 @@ class AccountBot:
                 self.cfg["volume"] = min(int(text[4:]), 100)
                 self.save()
                 await update.reply(f"🔊 صدا: {self.cfg['volume']}")
-            elif text in ("همگانی", "همگانی خاموش"):
-                g["public"] = text == "همگانی"
-                self.save()
-                await update.reply("همه می‌تونن استفاده کنن." if g["public"] else "فقط ادمین‌ها.")
-            elif text in ("ادمین", "رفع ادمین"):
-                msg = await replied(self.app, update)
-                t = msg.author_object_guid if msg else None
-                if not t:
-                    return await update.reply("↩️ روی پیام اون فرد ریپلای کن.")
-                g["admins"] = [a for a in g["admins"] if a != t] + ([t] if text == "ادمین" else [])
-                self.save()
+            elif text == "اشتراک":
+                await update.reply(f"⏳ {license.left(sub)}" if sub else "این گروه اشتراک نداره.")
+            elif text in ("همگانی", "همگانی خاموش", "ادمین", "رفع ادمین"):
+                if not owner:
+                    return await update.reply("فقط مالک گروه می‌تونه.")
+                if not sub:
+                    return await update.reply("این گروه اشتراک نداره.")
+                t = None
+                if text in ("ادمین", "رفع ادمین"):
+                    msg = await replied(self.app, update)
+                    t = msg.author_object_guid if msg else None
+                    if not t:
+                        return await update.reply("↩️ روی پیام اون فرد ریپلای کن.")
+                with self.store.edit() as d:
+                    cur = d["subs"][self.slot]
+                    if t:
+                        cur["admins"] = [a for a in cur["admins"] if a != t] + ([t] if text == "ادمین" else [])
+                    else:
+                        cur["public"] = text == "همگانی"
                 await update.reply("✅ انجام شد.")
         except Exception as e:
             print("error:", repr(e))
