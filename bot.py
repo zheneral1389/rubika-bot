@@ -1,13 +1,16 @@
 import asyncio
-import base64
-import io
+import hmac
+import html
 import json
 import os
-import tarfile
+import secrets
 import subprocess
 import sys
+import threading
 import time
 import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs
 from pathlib import Path
 
 import av
@@ -71,15 +74,6 @@ def find_key(obj, key):
             if found:
                 return found
     return None
-
-
-def restore():
-    """روی سرور، نشست‌ها را از متغیر SESSION_DATA بازسازی می‌کند."""
-    packed = os.environ.get("SESSION_DATA")
-    if packed and not (DATA / "owner.txt").exists():
-        DATA.mkdir(exist_ok=True)
-        with tarfile.open(fileobj=io.BytesIO(base64.b64decode(packed)), mode="r:gz") as tar:
-            tar.extractall(DATA)
 
 
 def render(src, dst, offset, volume):
@@ -380,25 +374,204 @@ def worker(n):
     bot.run()
 
 
-def launch():
-    restore()
+def login(n):
+    """ورود تعاملی؛ ورودی‌ها از صفحه وب می‌رسند."""
+    with Client(name=str(DATA / f"account_{n}")) as client:
+        guid = client.get_me().user.user_guid
     if not (DATA / "owner.txt").exists():
-        raise SystemExit("اول login.py را اجرا و حساب ۱ را وارد کنید.")
-    numbers = [n for n in range(1, 6) if list(DATA.glob(f"account_{n}.*"))]
-    start = lambda n: subprocess.Popen([sys.executable, __file__, str(n)])
-    procs = {n: start(n) for n in numbers}
-    print("حساب‌های فعال:", numbers)
-    try:
-        while True:
-            time.sleep(10)
-            for n, p in procs.items():
-                if p.poll() is not None:
-                    print("اجرای دوباره حساب", n)
-                    procs[n] = start(n)
-    finally:
-        for p in procs.values():
-            p.terminate()
+        (DATA / "owner.txt").write_text(guid)
+    (DATA / f"account_{n}.ok").write_text(guid)
+    print("✅ ورود موفق بود.")
+
+
+workers = {}                 # شماره -> پردازه ربات
+pending = {"n": None, "proc": None, "out": "", "at": 0}
+guard_lock = threading.RLock()
+
+
+def stop_process(proc):
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+def remove_account(n):
+    stop_process(workers.pop(n, None))
+    ok = DATA / f"account_{n}.ok"
+    owner = DATA / "owner.txt"
+    was_owner = ok.exists() and owner.exists() and ok.read_text() == owner.read_text()
+    for f in [*DATA.glob(f"account_{n}.*"), DATA / f"state_{n}.json"]:
+        f.unlink(missing_ok=True)
+    if was_owner:
+        owner.unlink()
+        others = sorted(DATA.glob("account_*.ok"))
+        if others:
+            owner.write_text(others[0].read_text())
+        for k in list(workers):
+            stop_process(workers.pop(k))
+
+
+def read_output(proc):
+    while True:
+        chunk = os.read(proc.stdout.fileno(), 1024)
+        if not chunk:
+            break
+        if pending["proc"] is proc:
+            pending["out"] = (pending["out"] + chunk.decode(errors="replace"))[-3000:]
+
+
+def start_login(n):
+    stop_process(pending["proc"])
+    remove_account(n)
+    proc = subprocess.Popen([sys.executable, "-u", __file__, "login", str(n)],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT)
+    pending.update(n=n, proc=proc, out="", at=time.monotonic())
+    threading.Thread(target=read_output, args=(proc,), daemon=True).start()
+
+
+PAGE = """<!doctype html><html lang="fa" dir="rtl"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>پنل ربات موزیک</title><style>
+body{{background:#0d0d10;color:#eee;font-family:sans-serif;max-width:420px;margin:auto;padding:16px}}
+h2{{color:#ff2b4a;text-shadow:0 0 8px #ff2b4a}}
+div{{border:1px solid #ff2b4a55;border-radius:12px;padding:12px;margin:10px 0}}
+input,button{{font-size:16px;padding:10px;border-radius:8px;border:1px solid #ff2b4a;margin:4px 0}}
+input{{width:92%;background:#17171c;color:#fff}}button{{background:#ff2b4a;color:#fff}}
+pre{{direction:ltr;white-space:pre-wrap;background:#000;padding:8px}}a{{color:#ff6b80}}
+form{{display:inline}}</style><h2>🎧 پنل ربات موزیک</h2>{body}</html>"""
+
+sessions = set()
+failures = []
+
+
+def button(action, label, n):
+    return (f'<form method="post"><input type="hidden" name="action" value="{action}">'
+            f'<input type="hidden" name="n" value="{n}"><button>{label}</button></form> ')
+
+
+def dashboard():
+    body = ""
+    proc = pending["proc"]
+    if proc:
+        running = proc.poll() is None
+        body += (f'<div>ورود حساب {pending["n"]}<pre>{html.escape(pending["out"])}</pre>')
+        if running:
+            body += ('<form method="post" style="display:block">'
+                     '<input type="hidden" name="action" value="send">'
+                     '<input name="text" autocomplete="off" placeholder="پاسخ سؤال بالا">'
+                     '<button>ارسال</button></form>' + button("cancel", "لغو", 0)
+                     + '<a href="/">تازه‌سازی</a></div>')
+        else:
+            body += button("cancel", "بستن", 0) + "</div>"
+    for n in range(1, 6):
+        ok = (DATA / f"account_{n}.ok").exists()
+        body += f'<div>حساب {n}: {"🟢 فعال" if ok else "⚪️ خالی"}<br>'
+        body += button("remove", "حذف", n) if ok else button("login", "ورود با شماره", n)
+        body += "</div>"
+    return body
+
+
+class Panel(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def authed(self):
+        cookie = self.headers.get("Cookie", "")
+        return any(f"sid={t}" in cookie for t in sessions)
+
+    def reply(self, body):
+        data = PAGE.format(body=body).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def redirect(self, cookie=None):
+        self.send_response(303)
+        self.send_header("Location", "/")
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.end_headers()
+
+    def do_GET(self):
+        if self.authed():
+            return self.reply(dashboard())
+        self.reply('<div><form method="post" style="display:block">'
+                   '<input type="hidden" name="action" value="auth">'
+                   '<input type="password" name="password" placeholder="رمز پنل">'
+                   '<button>ورود</button></form></div>')
+
+    def do_POST(self):
+        size = min(int(self.headers.get("Content-Length", 0)), 4096)
+        form = {k: v[0] for k, v in parse_qs(self.rfile.read(size).decode()).items()}
+        action = form.get("action")
+        if action == "auth":
+            now = time.monotonic()
+            failures[:] = [t for t in failures if now - t < 600]
+            password = os.environ.get("ADMIN_PASSWORD", "")
+            given = form.get("password", "")
+            if (len(failures) < 10 and len(password) >= 10
+                    and hmac.compare_digest(given.encode(), password.encode())):
+                token = secrets.token_urlsafe(32)
+                sessions.add(token)
+                return self.redirect(f"sid={token}; HttpOnly; Secure; SameSite=Strict; Path=/")
+            failures.append(now)
+            return self.redirect()
+        if not self.authed():
+            return self.redirect()
+        n = int(form.get("n", "0")) if form.get("n", "0").isdecimal() else 0
+        with guard_lock:
+            proc = pending["proc"]
+            if action == "login" and 1 <= n <= 5:
+                start_login(n)
+            elif action == "remove" and 1 <= n <= 5:
+                remove_account(n)
+            elif action == "send" and proc and proc.poll() is None:
+                proc.stdin.write((form.get("text", "").strip() + "\n").encode())
+                proc.stdin.flush()
+            elif action == "cancel":
+                stop_process(proc)
+                if pending["n"] and not (DATA / f'account_{pending["n"]}.ok').exists():
+                    remove_account(pending["n"])
+                pending.update(n=None, proc=None, out="")
+        if action in ("login", "send"):
+            time.sleep(4)
+        self.redirect()
+
+
+def launch():
+    DATA.mkdir(exist_ok=True)
+    if len(os.environ.get("ADMIN_PASSWORD", "")) < 10:
+        print("متغیر ADMIN_PASSWORD (حداقل ۱۰ نویسه) را بسازید.")
+    port = int(os.environ.get("PORT", 8080))
+    server = ThreadingHTTPServer(("0.0.0.0", port), Panel)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    print("پنل روی پورت", port)
+    while True:
+        with guard_lock:
+            proc = pending["proc"]
+            if proc and proc.poll() is None and time.monotonic() - pending["at"] > 600:
+                stop_process(proc)
+            for n in range(1, 6):
+                if not (DATA / f"account_{n}.ok").exists():
+                    continue
+                if n not in workers or workers[n].poll() is not None:
+                    print("اجرای حساب", n)
+                    workers[n] = subprocess.Popen(
+                        [sys.executable, "-u", __file__, str(n)], stdin=subprocess.DEVNULL)
+        time.sleep(10)
 
 
 if __name__ == "__main__":
-    worker(int(sys.argv[1])) if len(sys.argv) > 1 else launch()
+    if sys.argv[1:2] == ["login"]:
+        login(int(sys.argv[2]))
+    elif len(sys.argv) > 1:
+        worker(int(sys.argv[1]))
+    else:
+        launch()
