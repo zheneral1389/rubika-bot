@@ -99,6 +99,7 @@ def render(src, dst, offset, volume):
 def worker(n):
     bot = Client(name=str(DATA / f"account_{n}"))
     master = (DATA / "owner.txt").read_text().strip()
+    print("voice methods:", [m for m in dir(bot) if "voice" in m or "call" in m])
     state_file = DATA / f"state_{n}.json"
     state = {"admins": [], "volume": 100, "repeat": False, "guard": True, "locked": False}
     if state_file.exists():
@@ -142,7 +143,12 @@ def worker(n):
         vid = await call_id(chat) or calls.get(chat)
         if not vid:
             return False
-        await bot.discard_group_voice_chat(chat, vid)
+        method = getattr(bot, "discard_group_voice_chat", None)
+        if method:
+            await method(chat, vid)
+        else:   # بعضی نسخه‌های rubpy این متد را ندارند؛ درخواست مستقیم
+            await bot.builder("discardGroupVoiceChat",
+                              input={"group_guid": chat, "voice_chat_id": vid})
         calls.pop(chat, None)
         return True
 
@@ -251,7 +257,18 @@ def worker(n):
                 f = getattr(msg, "file_inline", None)
                 if not f or f.type not in ("Music", "Voice", "File"):
                     return await say("❌ خطا", "روی یک آهنگ ریپلای کنید.")
-                data = await bot.download(f)
+                await say("⏳ در حال دانلود", "▸ کمی صبر کنید")
+                lock.release()   # دستورهای دیگر منتظر دانلود نمانند
+                try:
+                    data = await bot.download(f)
+                except Exception as e:
+                    print("download:", repr(e))
+                    data = None
+                finally:
+                    await lock.acquire()
+                if not data:
+                    return await say("❌ دانلود نشد", "اتصال سرور به روبیکا قطع شد.", "دوباره امتحان کنید.")
+                song = songs.get(chat)
                 await pause(chat)
                 path = DATA / f"song_{n}_{chat}"
                 path.write_bytes(data)
@@ -363,6 +380,11 @@ def worker(n):
     @bot.on_message_updates(filters.text)
     async def on_text(update):
         text = (update.text or "").strip()
+        text = text.replace("ي", "ی").replace("ك", "ک")
+        if text == "ادمین ها":
+            text = "ادمین‌ها"
+        if text == "پاکسازی ادمین ها":
+            text = "پاکسازی ادمین‌ها"
         if not text:
             return
         try:
