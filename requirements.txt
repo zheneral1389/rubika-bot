@@ -1,0 +1,4 @@
+rubpy==7.3.5
+aiortc
+av
+numpy
